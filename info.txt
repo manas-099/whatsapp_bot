@@ -1,0 +1,125 @@
+whatsapp-bot/
+├── app/
+│   ├── __init__.py
+│   ├── main.py                 # FastAPI app, /webhook endpoint
+│   ├── config.py               # env vars (API keys, URLs)
+│   ├── models.py               # Pydantic models (webhook payload, LLM response)
+│   │
+│   ├── services/
+│   │   ├── __init__.py
+│   │   ├── crm.py              #  CRM API calls
+│   │   ├── llm_client.py       #  LLM calls
+│   │   ├── chatwoot.py         # Chatwoot API (send msg, handoff, etc.)
+│   │   └── intent_router.py    # Routes LLM intent to correct action
+│   │
+│   └── session/
+│       ├── __init__.py
+│       └── store.py            # In-memory or Redis session store
+│
+├── prompts/
+│   └── system_prompt.txt       #  persona + rules template
+│
+├── .env
+├── requirements.txt
+└── README.md
+
+
+WhatsApp msg
+    ↓
+main.py  (receives webhook)
+    ↓
+config_loader    → settings (always loaded)
+    ↓
+schemas          → validate webhook JSON
+    ↓
+session_store    → load existing session (history + ctx)
+    ↓
+crm_client       → fetch customer data (first turn only)
+    ↓
+model_loader     → build prompt + call Gemini → LLMIntent
+    ↓
+intent_router    → read action → dispatch
+    ↓
+chatwoot_client  → send reply / handoff / note
+    ↓
+session_store    → save updated history
+
+
+
+
+Working of the first code (test_main.py)
+This is a FastAPI webhook receiver for Chatwoot. When a customer sends a WhatsApp message, Chatwoot forwards an event to /webhook. The code does:
+
+Startup – Builds a LangGraph agent (chatbot) once, with memory per conversation.
+
+Health check – /health endpoint returns status.
+
+Webhook processing (/webhook):
+
+Parses and validates the incoming JSON payload using a Pydantic schema (WebhookPayload).
+
+Filters: only message_created events, only incoming (customer) messages, non‑empty content.
+
+Extracts conversation ID, phone number, customer name.
+
+Builds a customer_data dictionary (name, phone, placeholder loan fields).
+(Future: fetch real data from CRM using phone number.)
+
+Calls run_agent() to get a reply from the LangGraph agent.
+
+In run_agent():
+
+Injects system prompt (built from customer data) and user message.
+
+Invokes the agent asynchronously with a thread_id = conversation ID (isolated memory).
+
+Scans the agent’s output messages for special markers (HANDOFF_TRIGGERED, CALLBACK_SCHEDULED) to add private notes or trigger a human handoff via handoff_to_human().
+
+Returns the agent’s reply text.
+
+Sends the agent’s reply back to Chatwoot using send_message() (which posts to the conversation).
+
+Local run – Uses Uvicorn to serve the app on port 8000.
+
+Purpose: Acts as an AI chatbot that answers customer inquiries, can escalate to a human agent, and logs internal notes – all integrated with Chatwoot + WhatsApp.
+
+
+
+
+
+Working of the second code (chatwoot_client)
+This is a thin asynchronous wrapper around Chatwoot’s REST API v1. It provides reusable functions:
+
+send_message(conversation_id, text)
+Posts a visible (non‑private) message from the bot to the conversation.
+
+handoff_to_human(conversation_id)
+Sets conversation status to open so that a human agent can take over.
+
+assign_team(conversation_id, team_id)
+Assigns the conversation to a specific Chatwoot team.
+
+resolve_conversation(conversation_id)
+Closes the conversation (status = resolved).
+
+get_conversation(conversation_id)
+Fetches conversation details (metadata, messages, etc.) as a dict.
+
+add_private_note(conversation_id, text)
+Adds an internal note (not visible to the customer) – useful for logging escalations or callbacks.
+
+All functions use httpx.AsyncClient with timeouts, read configuration from settings (base URL, account ID, API token), and log errors. They return bool (success/failure) or an optional dict.
+
+Purpose: Centralises all Chatwoot API calls, keeps the main application clean, and handles authentication and error logging consistently.
+
+Summary of relation
+First code (main.py)	Second code (chatwoot_client.py)
+Defines the webhook endpoint and business logic (agent, escalation)	Provides low-level Chatwoot API methods
+Imports send_message, handoff_to_human, add_private_note	Exports those exact functions
+Calls send_message(conv_id, reply) to send the bot’s answer	Implements the HTTP POST to Chatwoot
+Calls handoff_to_human(conv_id) when agent escalates	Implements status toggle to “open”
+Calls add_private_note(...) for internal logging	Implements private message POST
+
+
+
+ngrok http 8000
