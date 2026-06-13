@@ -11,3 +11,107 @@ Tool executes → Sonnet sees result → final reply
 Guardrail (Python regex)
     ↓
 Formatter → WA Send
+
+
+
+
+
+
+
+
+
+project_root/
+│
+├── config.py                          ← REGISTRY_BACKEND, REDIS_URL, REDIS_TTL, .env loading
+├── main.py                            ← FastAPI app, startup/shutdown, build_graph() once here
+├── requirements.txt
+├── .env
+│
+├── utils/
+│   ├── __init__.py
+│   └── model_loader.py                ← ModelLoader — no change
+│
+├── backend_2/
+│   ├── __init__.py
+│   │
+│   ├── agent_builder/
+│   │   ├── __init__.py
+│   │   ├── new_graph_builder.py       ← agent graph — no change needed
+│   │   └── prompts.py                 ← SUPPORT_SYSTEM_PROMPT, SUPERVISOR_SYSTEM_PROMPT — no change
+│   │
+│   ├── registry/
+│   │   ├── __init__.py
+│   │   ├── base.py                    ← abstract class — no change
+│   │   ├── memory_backend.py          ← in-memory impl — no change
+│   │   ├── redis_backend.py           ← redis impl — no change
+│   │   ├── factory.py                 ← singleton get_registry() — no change
+│   │   └── llm_loader.py              ← load + get LLM instances — no change
+│   │
+│   ├── api/
+│   │   ├── __init__.py
+│   │   └── conversation.py            ← CHANGE: remove build_graph(), add request.app.state.agent
+│   │
+│   └── resources/                     ← auto-created
+│       └── agent_graph.png
+│
+└── test.py                            ← CHANGE: add setup(), build graph once at top
+
+feat(agent): v3 - production-grade agentic WhatsApp bot architecture
+  │     │               │
+  │     │               └── commit message — what you did
+  │     │
+  │     └── scope — which part of codebase you touched
+  │                 (agent, api, registry, config etc.)
+  │
+  └── type — what kind of change this is
+
+
+feat(agent): v3 - production-grade agentic WhatsApp bot architecture
+
+Core architecture:
+- LangGraph multi-node agent with supervisor + support routing
+- State-based prompt injection (current_state_prompt per message from UI)
+- Support system variables dict injected into prompts at runtime via SafeDict
+
+LLM registry:
+- Abstract LLMRegistryBackend with InMemory + Redis implementations
+- Per-thread LLM instances keyed by conversation_id
+- Cache miss recovery — reloads from provider on server restart
+- Factory pattern with singleton get_registry()
+- Swappable via REGISTRY_BACKEND env var (memory/redis)
+
+API:
+- POST /conversation/start — pick LLM from UI dropdown, register under thread_id
+- POST /conversation/message — stateless per message, agent read from app.state
+- DELETE /conversation/{id} — explicit cleanup
+- GET /health, /providers
+
+Error handling:
+- Custom exception hierarchy: AgentError → LLMFailureError → RateLimit/Auth/Timeout
+- CRMFetchError, SupervisorParseError, PromptInjectionError, WASenderError
+- 3x exponential backoff retry on all LLM calls
+- Central error_node — user always receives a message even on failure
+- logger.error + traceback on every serious error path
+
+Prompt engineering:
+- SUPERVISOR_SYSTEM_PROMPT — static classification prompt
+- SUPPORT_SYSTEM_PROMPT — static with {plan} placeholder
+- current_state_prompt — dynamic per message from UI (RPC → WTP → PTP etc.)
+- SafeDict injection — missing variables left as-is, never crash
+
+Performance:
+- build_graph() called once at FastAPI startup, stored on app.state
+- LLMs loaded once at conversation start, cached in registry
+- Zero LLM loading per message turn
+
+Files added:
+  backend_2/agent_builder/new_graph_builder.py
+  backend_2/agent_builder/prompts.py
+  backend_2/registry/base.py
+  backend_2/registry/memory_backend.py
+  backend_2/registry/redis_backend.py
+  backend_2/registry/factory.py
+  backend_2/registry/llm_loader.py
+  backend_2/api/conversation.py
+  config.py
+  main.py
