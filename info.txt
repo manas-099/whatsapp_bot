@@ -123,3 +123,17 @@ Calls add_private_note(...) for internal logging	Implements private message POST
 
 
 ngrok http 8000
+
+Entry (Python)
+    ↓
+Supervisor LLM #1 [haiku]     ← 1 call: intent + route + plan
+    ↓              ↓
+support_agent   escalation_agent (Python only)
+  LLM #2 [sonnet]
+  ReAct loop:
+    Thought → Action → Tool → Observation → Reflect
+    (same LLM call loops, not new LLM instances)
+    ↓
+Guardrail (Python: regex + blocklist)
+    ↓
+Formatter → WA Sender

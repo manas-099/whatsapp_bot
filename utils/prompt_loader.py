@@ -31,7 +31,13 @@ def load_system_prompt() -> str:
     """Shortcut — loads system_prompt.txt directly."""
     return load_prompt("system_prompt.txt")
 
+def load_intent_classification() -> str:
+    """Shortcut — loads intent_classification.txt directly."""
+    return load_prompt("intent_classification.txt")
 
+def load_support_prompt() -> str:
+    """Shortcut — loads support.txt directly."""
+    return load_prompt("support.txt")
 # ── Test ──────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     text = load_system_prompt()

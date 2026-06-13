@@ -5,5 +5,8 @@ llm:
   nvidia:
     provider: "openrouter"
     model_name: "nvidia/nemotron-3-ultra-550b-a55b:free" 
+  openrouter_liquidai:
+    provider: "openrouter"
+    model_name: "liquid/lfm-2.5-1.2b-thinking:free"  
   
     #nvidia/nemotron-3-ultra-550b-a55b:free

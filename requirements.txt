@@ -12,3 +12,4 @@ pydantic-settings
 httpx
 redis
 langchain_openrouter
+rich

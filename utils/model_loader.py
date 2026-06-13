@@ -21,7 +21,7 @@ class ConfigLoader:
         return self.config[key]
     
 class ModelLoader(BaseModel):
-    model_provider:Literal['nvidia','gemini']="gemini"
+    model_provider:Literal['nvidia','gemini','openrouter_liquidai']="gemini"
     config:Optional[ConfigLoader]=Field(default=None,exclude=True)
 
     def model_post_init(self, context:Any)->None:
@@ -43,12 +43,21 @@ class ModelLoader(BaseModel):
             openrouter_api_key=os.getenv("OPENROUTER_API_KEY")
 
             model_name=self.config['llm']['nvidia']['model_name']
-            model = ChatOpenRouter(
+            llm = ChatOpenRouter(
                 model=model_name,
                 api_key=openrouter_api_key,
                 # temperature=0.8,
             )
-            llm=model
+        elif self.model_provider=="openrouter_liquidai":
+            print("loading openrouter liquidai model ")
+            openrouter_api_key=os.getenv("OPENROUTER_API_KEY")
+
+            model_name=self.config['llm']['openrouter_liquidai']['model_name']
+            llm = ChatOpenRouter(
+                model=model_name,
+                api_key=openrouter_api_key,
+                # temperature=0.8,
+            )
         return llm
     
 

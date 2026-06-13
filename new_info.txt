@@ -1,0 +1,13 @@
+Entry (hydrate session)
+    ↓
+Supervisor/Haiku (route: support vs escalation)
+    ↓                    ↓
+Support/Sonnet       Escalation (Python, canned msg)
+bind_tools([web_search])
+One LLM call — Sonnet decides tool or direct reply
+    ↓ tool called?
+Tool executes → Sonnet sees result → final reply
+    ↓
+Guardrail (Python regex)
+    ↓
+Formatter → WA Send
