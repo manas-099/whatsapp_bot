@@ -4,7 +4,7 @@ import logging
 from typing import Any, Dict, Optional
 
 from backend_3.registry.base import LLMRegistryBackend
-from config import REGISTRY_BACKEND
+from backend_3.config import REGISTRY_BACKEND
 
 logger = logging.getLogger(__name__)
 

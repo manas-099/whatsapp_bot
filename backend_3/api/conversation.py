@@ -2,21 +2,21 @@ from __future__ import annotations
 
 import logging
 import time
-import uuid
 import traceback
+import uuid
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, HTTPException, Request
+from langchain_core.messages import HumanMessage
 from pydantic import BaseModel, Field
 
+from backend_3.agent_builder.graph_builder import LLMFailureError
 from backend_3.registry.factory import get_registry
 from backend_3.registry.llm_loader import (
     SUPPORTED_PROVIDERS,
-    load_and_register_llms,
     get_llm_instances,
+    load_and_register_llms,
 )
-from backend_3.agent_builder.graph_builder import LLMFailureError
-from langchain_core.messages import HumanMessage
 
 logger   = logging.getLogger(__name__)
 router   = APIRouter(prefix="/conversation", tags=["conversation"])
@@ -28,16 +28,30 @@ registry = get_registry()
 # ═════════════════════════════════════════════════════════════════════════════
 
 class StartConversationRequest(BaseModel):
-    user_id:      str
-    llm_provider: str = Field(..., description=f"One of: {sorted(SUPPORTED_PROVIDERS)}")
+    user_id: str
+
+    # Supervisor LLM config
+    supervisor_provider:   str            = Field(..., description=f"One of: {sorted(SUPPORTED_PROVIDERS)}")
+    supervisor_api_key:    Optional[str]  = Field(default=None, description="Supervisor API key. Falls back to server env if not provided.")
+    supervisor_model_name: Optional[str]  = Field(default=None, description="Supervisor model name. Falls back to config.yaml if not provided.")
+
+    # Support LLM config
+    support_provider:      str            = Field(..., description=f"One of: {sorted(SUPPORTED_PROVIDERS)}")
+    support_api_key:       Optional[str]  = Field(default=None, description="Support API key. Falls back to server env if not provided.")
+    support_model_name:    Optional[str]  = Field(default=None, description="Support model name. Falls back to config.yaml if not provided.")
 
 
 class StartConversationResponse(BaseModel):
-    conversation_id: str
-    llm_provider:    str
-    user_id:         str
-    created_at:      float
-    message:         str
+    conversation_id:          str
+    user_id:                  str
+    created_at:               float
+    supervisor_provider:      str
+    support_provider:         str
+    supervisor_key_source:    str   # "ui" or "env"
+    support_key_source:       str   # "ui" or "env"
+    supervisor_model_source:  str   # "ui" or "config"
+    support_model_source:     str   # "ui" or "config"
+    message:                  str
 
 
 class SendMessageRequest(BaseModel):
@@ -60,50 +74,85 @@ class SendMessageResponse(BaseModel):
 @router.post("/start", response_model=StartConversationResponse)
 async def start_conversation(req: StartConversationRequest):
     """
-    Called when user opens chat and picks LLM from dropdown.
-    Loads LLM once, registers under thread_id.
+    Called when user opens chat and picks LLMs from UI dropdowns.
+    Accepts separate supervisor + support provider, api_key, model_name.
+    Falls back to server env / config.yaml if not provided.
+    Loads both LLMs once, registers under thread_id.
     Returns conversation_id for all subsequent messages.
     """
-    if req.llm_provider not in SUPPORTED_PROVIDERS:
+    # Validate both providers
+    if req.supervisor_provider not in SUPPORTED_PROVIDERS:
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported provider '{req.llm_provider}'. Choose from: {sorted(SUPPORTED_PROVIDERS)}",
+            detail=f"Unsupported supervisor provider '{req.supervisor_provider}'. "
+                   f"Choose from: {sorted(SUPPORTED_PROVIDERS)}",
+        )
+    if req.support_provider not in SUPPORTED_PROVIDERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported support provider '{req.support_provider}'. "
+                   f"Choose from: {sorted(SUPPORTED_PROVIDERS)}",
         )
 
     thread_id  = f"thread_{uuid.uuid4().hex[:12]}"
     created_at = time.time()
 
     try:
-        # Save provider to Redis/memory
+        # Store full metadata for both LLMs
         await registry.set_provider(
-            thread_id = thread_id,
-            provider  = req.llm_provider,
-            user_id   = req.user_id,
+            thread_id             = thread_id,
+            user_id               = req.user_id,
+            supervisor_provider   = req.supervisor_provider,
+            supervisor_api_key    = req.supervisor_api_key,
+            supervisor_model_name = req.supervisor_model_name,
+            support_provider      = req.support_provider,
+            support_api_key       = req.support_api_key,
+            support_model_name    = req.support_model_name,
         )
 
-        # Load LLM and cache instances under thread_id
+        # Load and cache both LLM instances
         await load_and_register_llms(
-            thread_id = thread_id,
-            provider  = req.llm_provider,
-            registry  = registry,
+            thread_id             = thread_id,
+            registry              = registry,
+            supervisor_provider   = req.supervisor_provider,
+            supervisor_api_key    = req.supervisor_api_key,
+            supervisor_model_name = req.supervisor_model_name,
+            support_provider      = req.support_provider,
+            support_api_key       = req.support_api_key,
+            support_model_name    = req.support_model_name,
         )
+
+        # Tell UI which source was used for each field
+        supervisor_key_source   = "ui"     if req.supervisor_api_key    else "env"
+        support_key_source      = "ui"     if req.support_api_key       else "env"
+        supervisor_model_source = "ui"     if req.supervisor_model_name else "config"
+        support_model_source    = "ui"     if req.support_model_name    else "config"
 
         logger.info(
-            "[/conversation/start] thread=%s provider=%s user=%s",
-            thread_id, req.llm_provider, req.user_id,
+            "[/conversation/start] thread=%s user=%s "
+            "supervisor=%s(key=%s,model=%s) support=%s(key=%s,model=%s)",
+            thread_id, req.user_id,
+            req.supervisor_provider, supervisor_key_source, supervisor_model_source,
+            req.support_provider, support_key_source, support_model_source,
         )
+
         return StartConversationResponse(
-            conversation_id = thread_id,
-            llm_provider    = req.llm_provider,
-            user_id         = req.user_id,
-            created_at      = created_at,
-            message         = "Conversation started successfully.",
+            conversation_id         = thread_id,
+            user_id                 = req.user_id,
+            created_at              = created_at,
+            supervisor_provider     = req.supervisor_provider,
+            support_provider        = req.support_provider,
+            supervisor_key_source   = supervisor_key_source,
+            support_key_source      = support_key_source,
+            supervisor_model_source = supervisor_model_source,
+            support_model_source    = support_model_source,
+            message                 = "Conversation started successfully.",
         )
 
     except LLMFailureError as e:
         logger.error(
-            "[/conversation/start] LLM load failed provider=%s user=%s: %s\n%s",
-            req.llm_provider, req.user_id, e, traceback.format_exc(),
+            "[/conversation/start] LLM load failed user=%s: %s\n%s",
+            req.user_id, e, traceback.format_exc(),
         )
         raise HTTPException(status_code=503, detail=str(e))
 
@@ -119,14 +168,12 @@ async def start_conversation(req: StartConversationRequest):
 async def send_message(req: SendMessageRequest, request: Request):
     """
     Called for every user message.
-    - Gets compiled agent from app.state (built once at startup in main.py)
-    - Looks up LLM instances from registry by conversation_id
-    - Runs agent, returns reply
+    Gets compiled agent from app.state (built once at startup).
+    Looks up LLM instances from registry by conversation_id.
+    Runs agent, returns reply.
     """
-    # ── Get agent built once at startup — no rebuild per request ─────────────
     agent = request.app.state.agent
 
-    # ── Validate conversation exists ──────────────────────────────────────────
     if not await registry.exists(req.conversation_id):
         raise HTTPException(
             status_code=404,
@@ -136,7 +183,6 @@ async def send_message(req: SendMessageRequest, request: Request):
             ),
         )
 
-    # ── Get LLM instances — handles cache miss recovery automatically ─────────
     try:
         instances = await get_llm_instances(req.conversation_id, registry)
     except LLMFailureError as e:
@@ -146,10 +192,9 @@ async def send_message(req: SendMessageRequest, request: Request):
         )
         raise HTTPException(status_code=503, detail=str(e))
 
-    # ── Build initial state ───────────────────────────────────────────────────
     state = {
         "messages":                 [HumanMessage(content=req.message)],
-        "user_id":                  "user_001",       # TODO: get from auth/session
+        "user_id":                  "user_001",   # TODO: get from auth/session
         "session_id":               req.conversation_id,
         "wa_message_id":            f"wamid_{uuid.uuid4().hex[:8]}",
         "timestamp":                time.time(),
@@ -168,15 +213,14 @@ async def send_message(req: SendMessageRequest, request: Request):
         "wa_send_failed":           False,
         "final_response":           None,
         "escalate":                 False,
-        "support_system_prompt":    None,   # entry_node sets from build_graph closure
-        "supervisor_system_prompt": None,   # entry_node sets from build_graph closure
+        "support_system_prompt":    None,
+        "supervisor_system_prompt": None,
         "current_state_prompt":     req.current_state_prompt,
         "support_system_variables": req.support_system_variables,
     }
 
     config = {"configurable": {"thread_id": req.conversation_id}}
 
-    # ── Run agent ─────────────────────────────────────────────────────────────
     try:
         result         = await agent.ainvoke(state, config=config)
         reply          = result.get("final_response") or "I'm unable to process your request right now."
@@ -202,10 +246,7 @@ async def send_message(req: SendMessageRequest, request: Request):
 
 @router.delete("/{conversation_id}")
 async def end_conversation(conversation_id: str):
-    """
-    Explicitly end a conversation and clean up registry.
-    Removes provider data from Redis/memory and LLM instance cache.
-    """
+    """Explicitly end a conversation and clean up registry."""
     if not await registry.exists(conversation_id):
         raise HTTPException(status_code=404, detail="Conversation not found.")
 
