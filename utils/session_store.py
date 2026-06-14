@@ -5,8 +5,11 @@ Key  : conv:{conversation_id}
 Value: JSON-serialised SessionData
 TTL  : settings.session_ttl_seconds  (default 1 hour)
 """
-from __future__ import annotations
 
+from __future__ import annotations
+from aiohttp import client_middleware_digest_auth
+from typing import cast
+from typing import Awaitable
 import json
 import logging
 from typing import Optional
@@ -36,7 +39,9 @@ async def _get_redis() -> Optional[aioredis.Redis]:
             decode_responses=True,
             socket_connect_timeout=2,
         )
-        await _redis.ping()
+        # await _redis.ping()
+        # Inside your async def _get_redis():
+        await cast(Awaitable[bool], _redis.ping())
         logger.info("Redis connected ✓")
         return _redis
     except Exception as exc:

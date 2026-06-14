@@ -16,18 +16,30 @@ from langgraph.graph import END, StateGraph, add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 from pathlib import Path
 from pydantic import BaseModel, Field, field_validator, ValidationError
-
+import re
+from datafog import DataFog
 logger = logging.getLogger(__name__)
 
 MAX_TOOL_ITERATIONS = 5
 MAX_LLM_RETRIES     = 3
 LLM_RETRY_DELAY     = 2.0
 
-_PII_PATTERNS = [
-    re.compile(r"\b\d{10,16}\b"),
-    re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b"),
-    re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
-    re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z]{2,}"),
+
+
+_datafog = DataFog()
+
+# Indian PII patterns DataFog doesn't cover out of box
+_INDIAN_PII_PATTERNS = [
+    re.compile(r"\b[2-9]{1}[0-9]{3}\s?[0-9]{4}\s?[0-9]{4}\b"),           # Aadhaar
+    re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]{1}\b"),                           # PAN
+    re.compile(r"\b[6-9][0-9]{9}\b"),                                       # Indian mobile
+    re.compile(r"\b[0-9]{9,18}\b"),                                         # Bank/UPI/account
+    re.compile(r"\b(pay|order|refund)_[A-Za-z0-9]{14,}\b", re.IGNORECASE), # Razorpay
+    re.compile(r"\b(CF|NACH|NEFT|RTGS|IMPS)[-_]?[A-Z0-9]{8,20}\b", re.IGNORECASE), # NACH/NEFT/CF
+    re.compile(r"\b[A-Z]{4}[0-9]{10,16}\b"),                               # Bank NEFT format
+    re.compile(r"\b[A-Z]{4}0[A-Z0-9]{6}\b"),                               # IFSC
+    re.compile(r"\b(TVS|HDBFS|SATIN|HDFC|ICICI|AXIS|SBI)[-/]?[A-Z0-9]{4,20}\b", re.IGNORECASE), # Loan account
+    re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE), # UUID
 ]
 _BLOCKLIST = re.compile(
     r"\b(kill|bomb|hack|exploit|credit.?card.?number|password|ssn)\b",
@@ -115,6 +127,7 @@ class AgentState(TypedDict):
     # Entry
     messages:                   Annotated[Sequence[BaseMessage], add_messages]
     user_id:                    str
+    lender_id:                  str
     session_id:                 str
     wa_message_id:              str
     timestamp:                  float
@@ -545,10 +558,20 @@ async def guardrails_node(state: AgentState) -> Dict[str, Any]:
             "blocked_reason":   "blocklist",
             "cleaned_response": _FALLBACK_BLOCKED,
         }
-
     pii_found = False
     cleaned   = candidate
-    for pattern in _PII_PATTERNS:
+
+    # DataFog handles email, phone, credit card
+    try:
+        datafog_result = _datafog.sanitize(cleaned, engine="regex")
+        if datafog_result != cleaned:
+            pii_found = True
+            cleaned   = datafog_result
+    except Exception as e:
+        logger.warning("[GUARDRAILS] DataFog failed, falling back to regex: %s", e)
+
+    # Indian PII patterns
+    for pattern in _INDIAN_PII_PATTERNS:
         if pattern.search(cleaned):
             pii_found = True
             cleaned   = pattern.sub("[REDACTED]", cleaned)
@@ -589,11 +612,11 @@ async def error_node(state: AgentState) -> Dict[str, Any]:
     user_message = _ERROR_MESSAGES.get(error_type, _ERROR_MESSAGES["default"])
 
     logger.error(
-        "[ERROR_NODE] error_type=%s error=%s user=%s session=%s",
+        "[ERROR_NODE] error_type=%s error=%s user=%s lender=%s session=%s",
         error_type, error_msg,
-        state.get("user_id"), state.get("session_id"),
+        state.get("user_id"), state.get("lender_id"), state.get("session_id"),
     )
-    _log("ERROR_NODE", f"error_type={error_type} → sending user-facing message")
+    _log("ERROR_NODE", f"user={state.get('user_id')} lender={state.get('lender_id', 'n/a')} session={state['session_id']} error_type={error_type} → sending user-facing message")
 
     return {
         "safe":             True,
@@ -657,7 +680,7 @@ def _trace_span(state: AgentState) -> None:
     elapsed = round(time.time() - state.get("timestamp", time.time()), 3)
     sv      = state.get("supervisor")
     _log("TRACE", (
-        f"user={state['user_id']} session={state['session_id']} "
+        f"user={state['user_id']} lender={state.get('lender_id', 'n/a')} session={state['session_id']} "
         f"intent={sv.intent if sv else 'n/a'} "
         f"tool_iters={state.get('tool_iterations', 0)} "
         f"elapsed_s={elapsed}"
@@ -737,7 +760,7 @@ def build_graph(
         short_term_ctx = {"session_id": state["session_id"], "turn_count": 1}
         user_profile   = {"user_id": state["user_id"], "name": "Customer", "tier": "standard"}
 
-        _log("ENTRY", f"user={state['user_id']} session={state['session_id']} hydrated")
+        _log("ENTRY", f"user={state['user_id']} lender={state.get('lender_id', 'n/a')}  session={state['session_id']} hydrated")
         return {
             "timestamp":                time.time(),
             "short_term_ctx":           short_term_ctx,
@@ -800,7 +823,14 @@ def build_graph(
     wf.add_edge("error_node",         "response_formatter")
 
     # Memory
-    checkpointer   = MemorySaver()
+    from backend_3.config import REDIS_URL, ENV
+
+    if ENV == "production":
+        from langgraph.checkpoint.redis import RedisSaver
+        checkpointer = RedisSaver.from_conn_string(REDIS_URL)
+    else:
+        from langgraph.checkpoint.memory import MemorySaver
+        checkpointer = MemorySaver()
     compiled_agent = wf.compile(checkpointer=checkpointer)
 
     # Save graph image

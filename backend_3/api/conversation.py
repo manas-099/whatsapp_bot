@@ -17,6 +17,10 @@ from backend_3.registry.llm_loader import (
     get_llm_instances,
     load_and_register_llms,
 )
+from backend_3.services.whatsapp_sender import (
+    WhatsAppSendError,
+    validate_whatsapp_credentials,
+)
 
 logger   = logging.getLogger(__name__)
 router   = APIRouter(prefix="/conversation", tags=["conversation"])
@@ -28,7 +32,8 @@ registry = get_registry()
 # ═════════════════════════════════════════════════════════════════════════════
 
 class StartConversationRequest(BaseModel):
-    user_id: str
+    user_id:   str
+    lender_id: str = Field(..., description="Lender/tenant identifier, e.g. 'TVS', 'HDBFS', 'SATIN'")
 
     # Supervisor LLM config
     supervisor_provider:   str            = Field(..., description=f"One of: {sorted(SUPPORTED_PROVIDERS)}")
@@ -40,10 +45,19 @@ class StartConversationRequest(BaseModel):
     support_api_key:       Optional[str]  = Field(default=None, description="Support API key. Falls back to server env if not provided.")
     support_model_name:    Optional[str]  = Field(default=None, description="Support model name. Falls back to config.yaml if not provided.")
 
+    # WhatsApp credentials (lender brings their own Meta API)
+    whatsapp_phone_number_id: Optional[str] = Field(default=None, description="Lender's Meta WhatsApp phone_number_id. Falls back to server default if not provided.")
+    whatsapp_access_token:    Optional[str] = Field(default=None, description="Lender's Meta WhatsApp access token. Falls back to server default if not provided.")
+    whatsapp_verify_token:    Optional[str] = Field(default=None, description="Lender's Meta webhook verify token, if different per lender.")
+
+    # The customer's WhatsApp number this conversation is for (used for phone→thread mapping)
+    customer_whatsapp_number: Optional[str] = Field(default=None, description="Customer's WhatsApp number (E.164, no '+'). Required for incoming webhook routing.")
+
 
 class StartConversationResponse(BaseModel):
     conversation_id:          str
     user_id:                  str
+    lender_id:                str
     created_at:               float
     supervisor_provider:      str
     support_provider:         str
@@ -51,6 +65,10 @@ class StartConversationResponse(BaseModel):
     support_key_source:       str   # "ui" or "env"
     supervisor_model_source:  str   # "ui" or "config"
     support_model_source:     str   # "ui" or "config"
+    whatsapp_key_source:      str   # "ui" or "env"
+    phone_mapping_set:        bool
+    whatsapp_validated:        bool
+    whatsapp_validation_skipped: bool
     message:                  str
 
 
@@ -78,6 +96,15 @@ async def start_conversation(req: StartConversationRequest):
     Accepts separate supervisor + support provider, api_key, model_name.
     Falls back to server env / config.yaml if not provided.
     Loads both LLMs once, registers under thread_id.
+
+    Optionally accepts lender's own WhatsApp credentials and the customer's
+    WhatsApp number — sets up phone→thread mapping so incoming webhook
+    messages can be routed back to this conversation.
+
+    WhatsApp credentials are validated against Meta's API on first
+    registration per lender (whatsapp_phone_number_id). If already
+    registered, validation is skipped.
+
     Returns conversation_id for all subsequent messages.
     """
     # Validate both providers
@@ -98,16 +125,20 @@ async def start_conversation(req: StartConversationRequest):
     created_at = time.time()
 
     try:
-        # Store full metadata for both LLMs
+        # Store full metadata for both LLMs + WhatsApp credentials
         await registry.set_provider(
-            thread_id             = thread_id,
-            user_id               = req.user_id,
-            supervisor_provider   = req.supervisor_provider,
-            supervisor_api_key    = req.supervisor_api_key,
-            supervisor_model_name = req.supervisor_model_name,
-            support_provider      = req.support_provider,
-            support_api_key       = req.support_api_key,
-            support_model_name    = req.support_model_name,
+            thread_id                = thread_id,
+            user_id                  = req.user_id,
+            lender_id                = req.lender_id,
+            supervisor_provider      = req.supervisor_provider,
+            supervisor_api_key       = req.supervisor_api_key,
+            supervisor_model_name    = req.supervisor_model_name,
+            support_provider         = req.support_provider,
+            support_api_key          = req.support_api_key,
+            support_model_name       = req.support_model_name,
+            whatsapp_phone_number_id = req.whatsapp_phone_number_id,
+            whatsapp_access_token    = req.whatsapp_access_token,
+            whatsapp_verify_token    = req.whatsapp_verify_token,
         )
 
         # Load and cache both LLM instances
@@ -122,32 +153,103 @@ async def start_conversation(req: StartConversationRequest):
             support_model_name    = req.support_model_name,
         )
 
+        # Set up phone → thread mapping for incoming webhook routing
+        phone_mapping_set = False
+        if req.customer_whatsapp_number:
+            await registry.set_phone_mapping(
+                lender_id    = req.lender_id,
+                phone_number = req.customer_whatsapp_number,
+                thread_id    = thread_id,
+            )
+            phone_mapping_set = True
+
+        # ── Register + validate lender's whatsapp_phone_number_id → lender_id ──
+        whatsapp_validated          = False
+        whatsapp_validation_skipped = False
+
+        if req.whatsapp_phone_number_id and req.whatsapp_access_token:
+            already_registered = await registry.get_lender_by_phone_number_id(
+                req.whatsapp_phone_number_id
+            )
+
+            if already_registered:
+                whatsapp_validation_skipped = True
+                logger.info(
+                    "[/conversation/start] phone_number_id=%s already registered to lender=%s — skipping re-validation",
+                    req.whatsapp_phone_number_id, already_registered,
+                )
+            else:
+                try:
+                    phone_meta = await validate_whatsapp_credentials(
+                        phone_number_id = req.whatsapp_phone_number_id,
+                        access_token    = req.whatsapp_access_token,
+                    )
+                    whatsapp_validated = True
+                    logger.info(
+                        "[/conversation/start] WhatsApp credentials validated lender=%s display_number=%s",
+                        req.lender_id, phone_meta.get("display_phone_number"),
+                    )
+                except WhatsAppSendError as e:
+                    logger.error(
+                        "[/conversation/start] WhatsApp credential validation failed lender=%s: %s",
+                        req.lender_id, e,
+                    )
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"WhatsApp credential validation failed: {e}",
+                    )
+
+                await registry.set_lender_phone_number_id(
+                    whatsapp_phone_number_id = req.whatsapp_phone_number_id,
+                    lender_id                = req.lender_id,
+                )
+
+        elif req.whatsapp_phone_number_id and not req.whatsapp_access_token:
+            logger.warning(
+                "[/conversation/start] whatsapp_phone_number_id provided without access_token — "
+                "skipping lender registration lender=%s phone_number_id=%s",
+                req.lender_id, req.whatsapp_phone_number_id,
+            )
+
         # Tell UI which source was used for each field
         supervisor_key_source   = "ui"     if req.supervisor_api_key    else "env"
         support_key_source      = "ui"     if req.support_api_key       else "env"
         supervisor_model_source = "ui"     if req.supervisor_model_name else "config"
         support_model_source    = "ui"     if req.support_model_name    else "config"
+        whatsapp_key_source     = "ui"     if req.whatsapp_access_token else "env"
 
         logger.info(
-            "[/conversation/start] thread=%s user=%s "
-            "supervisor=%s(key=%s,model=%s) support=%s(key=%s,model=%s)",
-            thread_id, req.user_id,
+            "[/conversation/start] thread=%s user=%s lender=%s "
+            "supervisor=%s(key=%s,model=%s) support=%s(key=%s,model=%s) "
+            "whatsapp_key_source=%s phone_mapping_set=%s "
+            "whatsapp_validated=%s whatsapp_validation_skipped=%s",
+            thread_id, req.user_id, req.lender_id,
             req.supervisor_provider, supervisor_key_source, supervisor_model_source,
             req.support_provider, support_key_source, support_model_source,
+            whatsapp_key_source, phone_mapping_set,
+            whatsapp_validated, whatsapp_validation_skipped,
         )
 
         return StartConversationResponse(
-            conversation_id         = thread_id,
-            user_id                 = req.user_id,
-            created_at              = created_at,
-            supervisor_provider     = req.supervisor_provider,
-            support_provider        = req.support_provider,
-            supervisor_key_source   = supervisor_key_source,
-            support_key_source      = support_key_source,
-            supervisor_model_source = supervisor_model_source,
-            support_model_source    = support_model_source,
-            message                 = "Conversation started successfully.",
+            conversation_id              = thread_id,
+            user_id                      = req.user_id,
+            lender_id                    = req.lender_id,
+            created_at                   = created_at,
+            supervisor_provider          = req.supervisor_provider,
+            support_provider             = req.support_provider,
+            supervisor_key_source        = supervisor_key_source,
+            support_key_source           = support_key_source,
+            supervisor_model_source      = supervisor_model_source,
+            support_model_source         = support_model_source,
+            whatsapp_key_source          = whatsapp_key_source,
+            phone_mapping_set            = phone_mapping_set,
+            whatsapp_validated           = whatsapp_validated,
+            whatsapp_validation_skipped  = whatsapp_validation_skipped,
+            message                      = "Conversation started successfully.",
         )
+
+    except HTTPException:
+        raise
 
     except LLMFailureError as e:
         logger.error(
@@ -192,9 +294,12 @@ async def send_message(req: SendMessageRequest, request: Request):
         )
         raise HTTPException(status_code=503, detail=str(e))
 
+    provider_meta = await registry.get_provider(req.conversation_id)
+
     state = {
         "messages":                 [HumanMessage(content=req.message)],
         "user_id":                  "user_001",   # TODO: get from auth/session
+        "lender_id":                (provider_meta or {}).get("lender_id", ""),
         "session_id":               req.conversation_id,
         "wa_message_id":            f"wamid_{uuid.uuid4().hex[:8]}",
         "timestamp":                time.time(),
