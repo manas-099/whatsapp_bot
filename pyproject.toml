@@ -7,6 +7,7 @@ requires-python = ">=3.14"
 dependencies = [
     "datafog>=4.4.0",
     "fastapi>=0.136.3",
+    "gradio>=6.18.0",
     "httpx>=0.28.1",
     "ipykernel>=7.3.0",
     "langchain>=1.3.8",

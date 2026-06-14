@@ -10,7 +10,7 @@ python-multipart
 pydantic
 pydantic-settings
 httpx
-
+gradiouv 
 langchain_openrouter
 rich
 redis[asyncio]>=5.0,<8.0
